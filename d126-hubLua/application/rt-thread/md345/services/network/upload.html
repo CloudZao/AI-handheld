@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>掌机 · 手机辅助配网</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c2024;color:#f3faf5;font:16px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:32px 22px}header{display:flex;justify-content:space-between;align-items:center;color:#a9f3c3;font-weight:700;letter-spacing:2px}
+i{display:inline-block;width:6px;height:16px;background:#a9f3c3;box-shadow:9px 3px #ffd399,18px 0 #a9f3c3;margin-right:30px;border-radius:3px}
+h1{font-size:29px;margin:32px 0 4px}p{color:#adbfbe;margin:4px 0 18px}
+button,input{border:0;border-radius:12px;padding:14px;font:inherit;width:100%;display:block}
+input{background:#172f32;color:white;border:1px solid #345256;margin:6px 0 14px}
+button{background:#acf5c0;color:#132c2a;font-weight:bold;cursor:pointer;margin:16px 0 10px}
+output{display:block;color:#ffd399;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<main><header><span><i></i><span id="library">游戏库</span></span><span>2D / LUA</span></header>
+<h1 id="heading">手机辅助配网</h1>
+<p id="guide">连接掌机热点后，请填写要让掌机连接的 Wi-Fi。网络信息会通过本地 HTTP 保存到掌机。</p>
+<label><span id="pinLabel">掌机配对码</span><input type="text" inputmode="numeric" id="pin" pattern="[0-9]{6}" maxlength="6" autocomplete="off" placeholder="6 位数字"></label>
+<label><span id="ssidLabel">2.4 GHz 网络名称</span><input id="ssid" maxlength="32"></label>
+<label><span id="passLabel">密码</span><input id="pass" type="password" maxlength="63" autocomplete="off"></label>
+<button id="saveNet">保存到掌机</button><output id="netStatus"></output></main>
+<script>
+const $=id=>document.getElementById(id);
+const english=document.documentElement.lang==='en-US';
+const tr=(zh,en)=>english?en:zh;
+if(english){
+ document.title='Handheld Wi-Fi setup';
+ $('library').textContent='Library';
+ $('heading').textContent='Wi-Fi setup';
+ $('guide').textContent='Connect your phone to the handheld hotspot, then enter the Wi-Fi network for your handheld. These details are sent over local HTTP.';
+ $('pinLabel').textContent='Pairing code on your handheld';
+ $('pin').placeholder='6 digits';
+ $('ssidLabel').textContent='2.4 GHz network name';
+ $('passLabel').textContent='Password';
+ $('saveNet').textContent='Save to handheld';
+}
+const table=Uint32Array.from({length:256},(_,i)=>{
+ for(let j=0;j<8;j++)i=(i>>>1)^((i&1)?0xedb88320:0);return i;
+});
+function crc(data){
+ let n=-1;
+ for(const b of data)n=table[(n^b)&255]^(n>>>8);
+ return ((~n)>>>0).toString(16).padStart(8,'0');
+}
+if(/^#\d{6}$/.test(location.hash))$('pin').value=location.hash.slice(1);
+$('saveNet').onclick=async()=>{
+ const enc=new TextEncoder(),s=enc.encode($('ssid').value),k=enc.encode($('pass').value);
+ const msg=$('netStatus');
+ if(!/^\d{6}$/.test($('pin').value)){msg.textContent=tr('请输入 6 位配对码','Enter the 6-digit pairing code.');return}
+ if(!s.length||s.length>32||k.length>63){msg.textContent=tr('名称需 1 至 32 字节，密码最多 63 字节','Network name must be 1–32 bytes. Password must be at most 63 bytes.');return}
+ if(k.length && k.length<8){msg.textContent=tr('密码至少 8 字节，开放网络请留空','Use at least 8 bytes or leave blank for an open network.');return}
+ const data=new Uint8Array([s.length,...s,...k]);
+ try{
+   const res=await fetch('/wifi',{method:'POST',headers:{'X-Pin':$('pin').value,'X-CRC':crc(data)},body:data});
+   msg.textContent=res.ok?tr('已保存，请按掌机 B 键返回，掌机会自动连接','Saved. Press B on your handheld to return and connect automatically.'):
+     res.status===403?tr('配对码错误','Incorrect pairing code.'):tr('保存失败','Could not save network.');
+   if(res.ok)$('pass').value='';
+ }catch{msg.textContent=tr('连接中断','Connection lost.')}
+};
+</script></html>

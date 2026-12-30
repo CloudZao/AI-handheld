@@ -1,0 +1,16 @@
+/build/
+/d126-hubLua/output/
+cloudzao_local.h
+STORE.INI
+store.ini
+*.log
+*.img
+*.cpio
+*.elf
+*.map
+.env
+.env.*
+*.key
+*.pfx
+*.pem
+__pycache__/

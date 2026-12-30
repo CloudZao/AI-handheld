@@ -1,0 +1,262 @@
+--- a/bsp/peripheral/wireless/aic8800/fdrv/macif/rwnx_main.c
++++ b/bsp/peripheral/wireless/aic8800/fdrv/macif/rwnx_main.c
+@@ -1000,14 +1000,14 @@
+     }
+ 
+     if (rwnx_hw->mode != WIFI_MODE_RFTEST && rwnx_hw->mode != WIFI_MODE_FTTEST) {
+-        // read & set base mac address
++#ifdef CONFIG_USE_LOCAL_MAC_ADDR
++        ret = rwnx_read_local_mac();
++        if (ret)
++            goto err_platon;
++#else
+         rwnx_read_efuse_mac(rwnx_hw);
+-    }
+-    #ifdef CONFIG_USE_LOCAL_MAC_ADDR
+-    rwnx_read_local_mac();
+-    #endif
+-
+-    if (rwnx_hw->mode != WIFI_MODE_RFTEST && rwnx_hw->mode != WIFI_MODE_FTTEST) {
++#endif
++
+         /* Reset FW */
+         ret = rwnx_send_reset(rwnx_hw);
+         if (ret) {
+@@ -1095,10 +1095,12 @@
+                    mac_addr_local[2], mac_addr_local[3],
+                    mac_addr_local[4], mac_addr_local[5]);
+ 
+-    if (mac_addr_local[0] | mac_addr_local[1] | mac_addr_local[2] |
+-        mac_addr_local[3] | mac_addr_local[4] | mac_addr_local[5]) {
+-        set_mac_address(mac_addr_local);
+-    }
++    if (!(mac_addr_local[0] | mac_addr_local[1] | mac_addr_local[2] |
++          mac_addr_local[3] | mac_addr_local[4] | mac_addr_local[5])) {
++        AIC_LOG_PRINTF("Invalid ChipID MAC\n");
++        return -1;
++    }
++    set_mac_address(mac_addr_local);
+     return 0;
+ }
+ #endif
+--- a/bsp/peripheral/wireless/aic8800/fdrv/macif/rwnx_msg_rx.c
++++ b/bsp/peripheral/wireless/aic8800/fdrv/macif/rwnx_msg_rx.c
+@@ -20,6 +20,9 @@
+ #include "rwnx_utils.h"
+ #include "aic_plat_log.h"
+ #include "sys_al.h"
++#ifdef RT_USING_WIFI
++#include <rtthread.h>
++#endif
+ 
+ extern uint8_t mac_vif_index;
+ 
+@@ -649,6 +652,9 @@
+ 
+     event.fhost_vif_idx = CO_GET_INDEX(fhost_vif, fhost_env.vif);
+     event.reason_code = param->reason_code;
++#ifdef RT_USING_WIFI
++    rt_kprintf("[wifi] STA disconnect reason=%u\n", (unsigned)param->reason_code);
++#endif
+ 
+     fhost_tx_do_sta_del(fhost_vif->ap_id);
+ 
+--- a/bsp/peripheral/wireless/aic8800/platform/rtos/rtos_port.c
++++ b/bsp/peripheral/wireless/aic8800/platform/rtos/rtos_port.c
+@@ -15,7 +15,50 @@
+ 
+ #if defined(CONFIG_PLAT_RTTHREAD)
+ #include <rtdbg.h>
++#if defined(AIC_DIAG345) || defined(AIC_MD345)
++/* Suppress WPA control strings, including potentially split key logs.
++ * Application-level connection state and throughput remain visible. */
++static void diag_wifi_log(const char *fmt, ...) { (void)fmt; }
++#define AIC_PLAT_PRINTF_API diag_wifi_log
++#elif defined(AIC_WALNUT_VOICE)
++#include <stdarg.h>
++#include <string.h>
++
++/* The binary WLAN library traces WPA control commands before sending them.
++ * In particular, SET_NETWORK carries the literal WPA passphrase or WEP key. */
++static void handheld_wifi_log(const char *fmt, ...)
++{
++    va_list args;
++    va_start(args, fmt);
++    if (strcmp(fmt, "[AIC_I]%s cmd:%s\n") == 0 ||
++        strcmp(fmt, "[AIC_I]Err %s, cmd:%s, res:%d, res2:%d\n") == 0) {
++        const char *caller = va_arg(args, const char *);
++        const char *cmd = va_arg(args, const char *);
++        if (cmd && strncmp(cmd, "SET_NETWORK ", 12) == 0)
++            cmd = "SET_NETWORK [values hidden]";
++        if (strstr(fmt, "res2:")) {
++            int result = va_arg(args, int);
++            int result2 = va_arg(args, int);
++            rt_kprintf(fmt, caller, cmd, result, result2);
++        } else {
++            rt_kprintf(fmt, caller, cmd);
++        }
++    } else if (strcmp(fmt, "[AIC_I]SET_NETWORK (%s) failed\r\n") == 0) {
++        rt_kprintf("[AIC_I]SET_NETWORK failed\r\n");
++    } else if (strcmp(fmt, "[AIC_I]Connect Wi-Fi: %s, %s\r\n") == 0) {
++        /* wlan_sta_connect(), used by the module's alternate STA entry point. */
++        rt_kprintf("[AIC_I]Connect Wi-Fi: %s\r\n", va_arg(args, const char *));
++    } else {
++        char line[RT_CONSOLEBUF_SIZE];
++        rt_vsnprintf(line, sizeof(line), fmt, args);
++        rt_kprintf("%s", line);
++    }
++    va_end(args);
++}
++#define AIC_PLAT_PRINTF_API         handheld_wifi_log
++#else
+ #define AIC_PLAT_PRINTF_API         rt_kprintf
++#endif
+ #endif
+ 
+ #define RTOS_AL_INFO_DUMP   0
+--- a/bsp/peripheral/wireless/aic8800/platform/wifi/wifi_if_drv.c
++++ b/bsp/peripheral/wireless/aic8800/platform/wifi/wifi_if_drv.c
+@@ -2,6 +2,7 @@
+  * Copyright (c) 2023, ArtInChip Technology Co., Ltd
+  *
+  * SPDX-License-Identifier: Apache-2.0
++ * Modified for the D126 handheld by the AI-handheld project, 2026-12-30.
+  */
+ 
+ #include <drivers/pin.h>
+@@ -44,6 +45,12 @@
+ static rt_int32_t wifi_if_sdio_probe(struct rt_mmcsd_card *card)
+ {
+     int idx;
++    if (card->sdio_function_num + 1 < SDIOM_MAX_FUNCS)
++        return -RT_EINVAL;
++    for (idx = 0; idx < SDIOM_MAX_FUNCS; idx++) {
++        if (!card->sdio_function[idx])
++            return -RT_EINVAL;
++    }
+     AIC_LOG_PRINTF("%s: card_type=%d, host_flags=0x%x\n", __func__, card->card_type, card->host->flags);
+     g_wifi_if_sdio = card;
+     g_wifi_host = card->host;
+@@ -56,13 +63,13 @@
+             card->sdio_function[idx]->num, card->sdio_function[idx]->manufacturer, card->sdio_function[idx]->product);
+     }
+ 
+-    aicwf_sdio_probe(&g_wifi_if_sdio_funcs[0]);
++    return aicwf_sdio_probe(&g_wifi_if_sdio_funcs[0]);
+ }
+ 
+ static rt_int32_t wifi_if_sdio_remove(struct rt_mmcsd_card *card)
+ {
+     AIC_LOG_PRINTF("%s: card_type=%d, host_flags=0x%x\n", __func__, card->card_type, card->host->flags);
+-    aicwf_sdio_remove(&g_wifi_if_sdio_funcs[0]);
++    return aicwf_sdio_remove(&g_wifi_if_sdio_funcs[0]);
+     return 0;
+ }
+ 
+@@ -86,22 +93,25 @@
+ };
+ 
+ #if 1
++struct rt_sdio_device_id *aic_wifi_target_id(void)
++{
++    int chip_id = CONFIG_CHIPID_SELECT;
++    #if defined(CONFIG_AIC8800D80_SUPPORT)
++    if (chip_id == PRODUCT_ID_AIC8800D80)
++        return wifi_if_sdio_ids_d80;
++    #endif
++    #if defined(CONFIG_AIC8800DC_SUPPORT) || defined(CONFIG_AIC8800DW_SUPPORT)
++    if ((chip_id == PRODUCT_ID_AIC8800DC) || (chip_id == PRODUCT_ID_AIC8800DW))
++        return wifi_if_sdio_ids_dcdw;
++    #endif
++    return NULL;
++}
++
+ int wifi_if_sdio_init(void)
+ {
+-    int chip_id = CONFIG_CHIPID_SELECT;
+-    if (0) {}
+-    #if defined(CONFIG_AIC8800D80_SUPPORT)
+-    else if (chip_id == PRODUCT_ID_AIC8800D80) {
+-        wifi_if_sdio_drv.id = wifi_if_sdio_ids_d80;
+-    }
+-    #endif
+-    #if defined(CONFIG_AIC8800DC_SUPPORT) || defined(CONFIG_AIC8800DW_SUPPORT)
+-    else if ((chip_id == PRODUCT_ID_AIC8800DC) || (chip_id == PRODUCT_ID_AIC8800DW)) {
+-        wifi_if_sdio_drv.id = wifi_if_sdio_ids_dcdw;
+-    }
+-    #endif
+-    else {
+-        AIC_LOG_PRINTF("invalid chip_id = %d\n", chip_id);
++    wifi_if_sdio_drv.id = aic_wifi_target_id();
++    if (!wifi_if_sdio_drv.id) {
++        AIC_LOG_PRINTF("invalid chip_id = %d\n", CONFIG_CHIPID_SELECT);
+         return -1;
+     }
+     AIC_LOG_PRINTF("sdio id = 0x%x\n", wifi_if_sdio_drv.id->product);
+--- a/bsp/peripheral/wireless/aic8800/platform/wifi/wifi_port_rtx.c
++++ b/bsp/peripheral/wireless/aic8800/platform/wifi/wifi_port_rtx.c
+@@ -213,7 +213,7 @@
+     int ret;
+     rt_uint8_t ssid_str[RT_WLAN_SSID_MAX_LENGTH + 1];
+     rt_uint8_t pass_str[RT_WLAN_PASSWORD_MAX_LENGTH + 1];
+-    rt_uint8_t *p_bssid;
++    rt_uint8_t any_bssid[RT_WLAN_BSSID_MAX_LENGTH] = {0};
+     int to_ms = CONFIG_WIFI_STA_CONN_TIMEOUT_MS;
+     memcpy(ssid_str, sta_info->ssid.val, sta_info->ssid.len);
+     ssid_str[sta_info->ssid.len] = '\0';
+@@ -221,11 +221,18 @@
+     pass_str[sta_info->key.len] = '\0';
+     AIC_LOG_PRINTF("%s ssid: %s\n", __func__, ssid_str);
+     fhost_get_mac_status_register(aic8800_mac_status_get_callback);
+-    p_bssid = &sta_info->bssid[0];
+-    if (p_bssid[0] || p_bssid[1] || p_bssid[2] || p_bssid[3] || p_bssid[4] || p_bssid[5]) {
+-        set_sta_connect_bssid((uint8_t *)p_bssid);
++    /* These hints are global in the AIC library. Scope them to one join. */
++    int directed = memcmp(sta_info->bssid, any_bssid, sizeof(any_bssid));
++    if (directed) {
++        set_sta_connect_bssid(sta_info->bssid);
++        if (sta_info->channel >= 1 && sta_info->channel <= 14)
++            set_sta_connect_chan_num(sta_info->channel);
+     }
+     ret = wlan_start_sta(ssid_str, pass_str, WLAN_CONNECT_TO_CFG_2_PARAM(WLAN_CONNECT_CFG_DISABLE_AUTO_RECONN, to_ms));
++    if (directed) {
++        set_sta_connect_chan_num(0);
++        set_sta_connect_bssid(any_bssid);
++    }
+     AIC_LOG_PRINTF("wlan_start_sta ret=%d\n", ret);
+     return ret;
+ }
+--- a/bsp/peripheral/wireless/aic8800/wpas/src/utils/wpa_debug.c
++++ b/bsp/peripheral/wireless/aic8800/wpas/src/utils/wpa_debug.c
+@@ -262,6 +262,7 @@
+ static void _wpa_hexdump(int level, const char *title, const u8 *buf,
+ 			 size_t len, int show)
+ {
++#ifndef AIC_MD345
+ 	size_t i;
+ 
+ #ifdef CONFIG_DEBUG_LINUX_TRACING
+@@ -384,6 +385,7 @@
+ 	}
+ #endif /* CONFIG_DEBUG_FILE */
+ #endif /* CONFIG_ANDROID_LOG */
++#endif /* !AIC_MD345 */
+ }
+ 
+ void wpa_hexdump(int level, const char *title, const void *buf, size_t len)
+@@ -401,6 +403,7 @@
+ static void _wpa_hexdump_ascii(int level, const char *title, const void *buf,
+ 			       size_t len, int show)
+ {
++#ifndef AIC_MD345
+ 	size_t i, llen;
+ 	const u8 *pos = buf;
+ 	const size_t line_len = 16;
+@@ -509,6 +512,7 @@
+ 	}
+ #endif /* CONFIG_DEBUG_FILE */
+ #endif /* CONFIG_ANDROID_LOG */
++#endif /* !AIC_MD345 */
+ }
+ 
+ 
