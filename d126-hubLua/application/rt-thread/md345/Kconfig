@@ -1,0 +1,5 @@
+config AIC_MD345
+    bool
+    default y
+    help
+        D126 3.45-inch handheld controls and ES8311 pin routing.

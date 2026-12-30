@@ -1,0 +1,22 @@
+Import('RTT_ROOT')
+Import('PRJ_APP')
+Import('rtconfig')
+from building import *
+
+cwd     = GetCurrentDir()
+src     = Glob('*.c')
+CPPPATH = [cwd, ]
+
+CFLAGS = ' -c -ffunction-sections'
+
+group   = DefineGroup('Applications', src, depend = [''], CPPPATH = CPPPATH, CFLAGS=CFLAGS)
+
+list = os.listdir(cwd)
+for item in list:
+    # Keep the shell and drivers, omit destructive flash and crypto demos in the launcher.
+    if PRJ_APP == 'md345' and item in ('test-spinor', 'test-mbedtls', 'test-mbedtls-csrp'):
+        continue
+    if os.path.isfile(os.path.join(cwd, item, 'SConscript')):
+        group = group + SConscript(os.path.join(item, 'SConscript'))
+
+Return('group')

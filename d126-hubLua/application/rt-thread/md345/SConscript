@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import os
+from building import DefineGroup, GetCurrentDir
+inc = os.path.join(GetCurrentDir(), 'services/network/upload_html.inc')
+with open(os.path.join(GetCurrentDir(), 'services/network/upload.html'), 'rb') as fp:
+    data = bytearray(fp.read())
+content = ''.join('"' + ''.join('\\x%02x' % b for b in data[i:i+48]) + '"\n'
+                  for i in range(0, len(data), 48)).encode()
+if not os.path.exists(inc) or open(inc, 'rb').read() != content:
+    with open(inc, 'wb') as fp:
+        fp.write(content)
+from SCons.Script import File, Glob, VariantDir
+
+root = GetCurrentDir()
+# Application sources use root-relative includes. Keep third-party build flags local.
+patterns = ('main.c', 'core/*.c', 'drivers/*/*.c', 'pages/*/*.c', 'services/*/*.c',
+            'ui/*.c', 'third_party/*.c', 'game/*.c', 'lua/*.c')
+sources = [src for pattern in patterns for src in Glob(pattern)]
+sources = [n for n in sources if n.name != 'lbaselib.c' and not n.name.startswith('hub_avatar_')]
+group = DefineGroup('D126 Lua handheld', sources, depend=[],
+                    CPPPATH=[root, root + '/game', root + '/lua'],
+                    LOCAL_CFLAGS=' -std=gnu11 -O2 -fno-strict-aliasing -DGA_SD_PACKAGE -DG2_LIBRARY_BANK')
+# Use the bundled streaming decoders without enabling the LVGL UI or zlib API.
+packages = os.path.normpath(os.path.join(root, '../../../packages'))
+jpeg = packages + '/artinchip/lvgl-ui/lvgl_v8/lvgl/src/extra/libs/sjpg'
+png = packages + '/third-party/miniz'
+VariantDir('avatar/jpeg', jpeg, duplicate=0)
+VariantDir('avatar/png', png, duplicate=0)
+avatar = Glob('services/account/hub_avatar_*.c') + [File('avatar/jpeg/tjpgd.c'), File('avatar/png/miniz_tinfl.c')]
+group = group + DefineGroup('D126 Avatar', avatar, depend=[],
+                    LOCAL_CPPPATH=[jpeg, png],
+                    LOCAL_CFLAGS=' -std=gnu11 -O2 -fno-strict-aliasing -DLV_USE_SJPG=1 -DLV_CONF_SKIP -DLV_KCONFIG_IGNORE -DMINIZ_NO_MALLOC')
+# The D126 uses ilp32f. Build the same fixed-point Opus sources as xingzhi-ai-470.
+opus = Glob('opus/*/*.c') + Glob('opus/silk/fixed/*.c')
+group = group + DefineGroup('D126 Opus', opus, depend=[],
+                     CPPPATH=[root + '/opus/include'],
+                     LOCAL_CPPPATH=[root + '/opus/' + d for d in ('.','celt','silk','silk/fixed','src')],
+                     LOCAL_CFLAGS=' -std=gnu11 -Os -Wno-unused-variable -DFIXED_POINT=1 -DDISABLE_FLOAT_API -DUSE_ALLOCA -DHAVE_ALLOCA_H -DHAVE_LRINTF=1 -DOPUS_BUILD')
+Return('group')
